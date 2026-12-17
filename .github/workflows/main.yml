@@ -1,4 +1,4 @@
-name: win 11 + tailscale + Download.bat script 
+name: win 11 + tailscale + Roblox + Antigravity + GDrive
 
 on:
   workflow_dispatch:
@@ -21,12 +21,12 @@ jobs:
 
           # Remove any existing rule with the same name to avoid duplication
           netsh advfirewall firewall delete rule name="RDP-Tailscale"
-         
-          # For testing, allow any incoming connection on port 3389
+
+          # Allow incoming connection on port 3389
           netsh advfirewall firewall add rule name="RDP-Tailscale" `
             dir=in action=allow protocol=TCP localport=3389
 
-          # (Optional) Restart the Remote Desktop service to ensure changes take effect
+          # Restart the Remote Desktop service to ensure changes take effect
           Restart-Service -Name TermService -Force
 
       - name: Create RDP User with Fixed Password
@@ -36,11 +36,11 @@ jobs:
           if (-not (Get-LocalUser -Name "RDP" -ErrorAction SilentlyContinue)) {
               New-LocalUser -Name "RDP" -Password $securePass -AccountNeverExpires
           }
-          Add-LocalGroupMember -Group "Administrators" -Member "RDP"
-          Add-LocalGroupMember -Group "Remote Desktop Users" -Member "RDP"
-         
+          Add-LocalGroupMember -Group "Administrators" -Member "RDP" -ErrorAction SilentlyContinue
+          Add-LocalGroupMember -Group "Remote Desktop Users" -Member "RDP" -ErrorAction SilentlyContinue
+
           echo "RDP_CREDS=User: RDP | Password: $password" >> $env:GITHUB_ENV
-         
+
           if (-not (Get-LocalUser -Name "RDP")) {
               Write-Error "User creation failed"
               exit 1
@@ -50,8 +50,8 @@ jobs:
         run: |
           $tsUrl = "https://pkgs.tailscale.com/stable/tailscale-setup-1.82.0-amd64.msi"
           $installerPath = "$env:TEMP\tailscale.msi"
-         
-          Invoke-WebRequest -Uri $tsUrl -OutFile $installerPath
+
+          Invoke-WebRequest -Uri $tsUrl -OutFile $installerPath -UseBasicParsing
           Start-Process msiexec.exe -ArgumentList "/i", "`"$installerPath`"", "/quiet", "/norestart" -Wait
           Remove-Item $installerPath -Force
 
@@ -59,7 +59,7 @@ jobs:
         run: |
           # Bring up Tailscale with the provided auth key and set a unique hostname
           & "$env:ProgramFiles\Tailscale\tailscale.exe" up --authkey=${{ secrets.TAILSCALE_AUTHKEY }} --hostname=gh-runner-$env:GITHUB_RUN_ID
-         
+
           # Wait for Tailscale to assign an IP
           $tsIP = $null
           $retries = 0
@@ -68,18 +68,17 @@ jobs:
               Start-Sleep -Seconds 5
               $retries++
           }
-         
+
           if (-not $tsIP) {
               Write-Error "Tailscale IP not assigned. Exiting."
               exit 1
           }
           echo "TAILSCALE_IP=$tsIP" >> $env:GITHUB_ENV
-     
+
       - name: Verify RDP Accessibility
         run: |
           Write-Host "Tailscale IP: $env:TAILSCALE_IP"
-         
-          # Test connectivity using Test-NetConnection against the Tailscale IP on port 3389
+
           $testResult = Test-NetConnection -ComputerName $env:TAILSCALE_IP -Port 3389
           if (-not $testResult.TcpTestSucceeded) {
               Write-Error "TCP connection to RDP port 3389 failed"
@@ -87,12 +86,150 @@ jobs:
           }
           Write-Host "TCP connectivity successful!"
 
-      - name: Maintain Connection + Watch RDP User
+      - name: Install rclone & Sync Google Drive (ThrowToSteal)
+        env:
+          RCLONE_CONF: ${{ secrets.RCLONE_CONF }}
+        run: |
+          $rcloneDir = "C:\rclone"
+          $projectDir = "C:\ThrowToSteal"
+          New-Item -ItemType Directory -Path $rcloneDir -Force | Out-Null
+          New-Item -ItemType Directory -Path $projectDir -Force | Out-Null
+
+          # Download portable rclone
+          $rcloneZip = "$env:TEMP\rclone.zip"
+          Invoke-WebRequest -Uri "https://downloads.rclone.org/rclone-current-windows-amd64.zip" -OutFile $rcloneZip -UseBasicParsing
+          Expand-Archive -Path $rcloneZip -DestinationPath "$env:TEMP\rclone_extract" -Force
+          $rcloneExe = Get-ChildItem -Path "$env:TEMP\rclone_extract" -Filter "rclone.exe" -Recurse | Select-Object -First 1
+          Copy-Item $rcloneExe.FullName -Destination "$rcloneDir\rclone.exe" -Force
+          Remove-Item $rcloneZip, "$env:TEMP\rclone_extract" -Recurse -Force
+
+          # Add C:\rclone to System PATH
+          $machinePath = [Environment]::GetEnvironmentVariable("Path", "Machine")
+          if ($machinePath -notlike "*$rcloneDir*") {
+              [Environment]::SetEnvironmentVariable("Path", "$machinePath;$rcloneDir", "Machine")
+          }
+          $env:Path += ";$rcloneDir"
+
+          # Restore rclone.conf from GitHub Secret and pull Google Drive folder
+          if (-not [string]::IsNullOrWhiteSpace($env:RCLONE_CONF)) {
+              $confPath = "$rcloneDir\rclone.conf"
+              [System.IO.File]::WriteAllText($confPath, $env:RCLONE_CONF)
+              Write-Host "Pulling gdrive:ThrowToSteal -> C:\ThrowToSteal ..."
+              try {
+                  & "$rcloneDir\rclone.exe" copy "gdrive:ThrowToSteal" $projectDir --config $confPath --create-empty-src-dirs
+                  Write-Host "Google Drive files synced to C:\ThrowToSteal"
+              }
+              catch {
+                  Write-Warning "Google Drive initial pull warning: $($_.Exception.Message)"
+              }
+          }
+          else {
+              Write-Host "RCLONE_CONF secret is empty. Run Setup_GDrive_FirstTime.bat on Desktop once to link Google Drive."
+          }
+
+      - name: Setup Roblox Studio, Antigravity & Desktop Helpers
+        run: |
+          $installersDir = "C:\Installers"
+          $publicDesktop = "C:\Users\Public\Desktop"
+          New-Item -ItemType Directory -Path $installersDir -Force | Out-Null
+
+          # 1. Pre-download official Roblox Studio Installer
+          try {
+              Write-Host "Downloading Roblox Studio Installer..."
+              Invoke-WebRequest -Uri "https://setup.rbxcdn.com/RobloxStudioInstaller.exe" `
+                                -OutFile "$installersDir\RobloxStudioInstaller.exe" -UseBasicParsing
+              Write-Host "Roblox Studio installer ready at $installersDir\RobloxStudioInstaller.exe"
+          }
+          catch {
+              Write-Warning "Roblox Studio download failed: $($_.Exception.Message)"
+          }
+
+          # 2. Install Google Antigravity CLI (official PowerShell installer)
+          try {
+              Write-Host "Installing Google Antigravity CLI..."
+              irm https://antigravity.google/cli/install.ps1 | iex
+              Write-Host "Antigravity CLI installed."
+          }
+          catch {
+              Write-Warning "Antigravity CLI install warning: $($_.Exception.Message)"
+          }
+
+          # 3. Try installing Google Antigravity IDE via winget if available
+          if (Get-Command winget -ErrorAction SilentlyContinue) {
+              try {
+                  Write-Host "Installing Antigravity IDE via winget..."
+                  winget install --id Google.AntigravityIDE -e --silent --accept-package-agreements --accept-source-agreements
+              }
+              catch {
+                  Write-Warning "winget Antigravity IDE install warning: $($_.Exception.Message)"
+              }
+          }
+          else {
+              Write-Host "winget not available on runner. Desktop download shortcut created for Antigravity IDE."
+          }
+
+          # 4. Create 1-click Desktop helper files (visible immediately on RDP login)
+          @(
+              "[InternetShortcut]"
+              "URL=https://antigravity.google/download/"
+          ) -join "`r`n" | Set-Content -Path "$publicDesktop\Download_Antigravity_IDE.url" -Encoding ASCII
+
+          @(
+              "@echo off"
+              "echo Launching official Roblox Studio Installer..."
+              'start "" "C:\Installers\RobloxStudioInstaller.exe"'
+          ) -join "`r`n" | Set-Content -Path "$publicDesktop\Install_Roblox_Studio.bat" -Encoding ASCII
+
+          @(
+              "@echo off"
+              "echo === FIRST-TIME GOOGLE DRIVE SETUP ==="
+              "echo 1. Type: n  (New remote)"
+              "echo 2. Name: gdrive"
+              "echo 3. Storage: drive  (Google Drive)"
+              "echo 4. Press Enter for defaults until browser login opens, then log in."
+              "echo."
+              "C:\rclone\rclone.exe config --config C:\rclone\rclone.conf"
+              "echo."
+              "echo Opening rclone.conf - COPY ALL TEXT and save it in GitHub Secret named RCLONE_CONF"
+              "notepad C:\rclone\rclone.conf"
+              "pause"
+          ) -join "`r`n" | Set-Content -Path "$publicDesktop\Setup_GDrive_FirstTime.bat" -Encoding ASCII
+
+          @(
+              "@echo off"
+              "echo === BACKING UP C:\ThrowToSteal AND MCP CONFIG TO GOOGLE DRIVE ==="
+              'if not exist "C:\ThrowToSteal\config" mkdir "C:\ThrowToSteal\config"'
+              'if exist "%USERPROFILE%\.gemini\config\mcp_config.json" ('
+              '    copy /Y "%USERPROFILE%\.gemini\config\mcp_config.json" "C:\ThrowToSteal\config\mcp_config.json" >nul'
+              "    echo Saved mcp_config.json into backup folder."
+              ")"
+              'C:\rclone\rclone.exe copy "C:\ThrowToSteal" "gdrive:ThrowToSteal" --config C:\rclone\rclone.conf --progress'
+              "echo."
+              "echo Backup complete! Safe to close RDP."
+              "pause"
+          ) -join "`r`n" | Set-Content -Path "$publicDesktop\Backup_To_GDrive.bat" -Encoding ASCII
+
+          @(
+              "@echo off"
+              "echo === PULLING LATEST FILES FROM GOOGLE DRIVE ==="
+              'C:\rclone\rclone.exe copy "gdrive:ThrowToSteal" "C:\ThrowToSteal" --config C:\rclone\rclone.conf --progress'
+              'if exist "C:\ThrowToSteal\config\mcp_config.json" ('
+              '    if not exist "%USERPROFILE%\.gemini\config" mkdir "%USERPROFILE%\.gemini\config"'
+              '    copy /Y "C:\ThrowToSteal\config\mcp_config.json" "%USERPROFILE%\.gemini\config\mcp_config.json" >nul'
+              "    echo Restored mcp_config.json!"
+              ")"
+              "echo Done!"
+              "pause"
+          ) -join "`r`n" | Set-Content -Path "$publicDesktop\Sync_From_GDrive.bat" -Encoding ASCII
+
+          Write-Host "Desktop helper scripts created in $publicDesktop"
+
+      - name: Maintain Connection + Watch RDP User + Auto-Backup
         run: |
           Write-Host "`n=== RDP ACCESS ==="
           Write-Host "Address: $env:TAILSCALE_IP"
           Write-Host "Username: RDP"
-          Write-Host "Password: $(echo $env:RDP_CREDS)"
+          Write-Host "Credentials: $env:RDP_CREDS"
           Write-Host "==================`n"
 
           $rdpProfile = "C:\Users\RDP"
@@ -102,21 +239,41 @@ jobs:
 
           while ($true) {
               if (Test-Path $rdpProfile) {
+                  # Auto-restore rclone.conf and saved mcp_config.json for RDP user
+                  try {
+                      if (Test-Path "C:\rclone\rclone.conf") {
+                          $rdpRcloneDir = "$rdpProfile\AppData\Roaming\rclone"
+                          New-Item -ItemType Directory -Path $rdpRcloneDir -Force | Out-Null
+                          Copy-Item "C:\rclone\rclone.conf" "$rdpRcloneDir\rclone.conf" -Force
+                          Write-Host "Restored rclone.conf for RDP user."
+                      }
+
+                      if (Test-Path "C:\ThrowToSteal\config\mcp_config.json") {
+                          $mcpDir = "$rdpProfile\.gemini\config"
+                          New-Item -ItemType Directory -Path $mcpDir -Force | Out-Null
+                          Copy-Item "C:\ThrowToSteal\config\mcp_config.json" "$mcpDir\mcp_config.json" -Force
+                          Write-Host "Restored mcp_config.json for RDP user."
+                      }
+                  }
+                  catch {
+                      Write-Warning "Profile config restore warning: $($_.Exception.Message)"
+                  }
+
+                  # Existing Downloads.bat workflow
                   try {
                       if (-not (Test-Path $startupPath)) {
                           New-Item -ItemType Directory -Path $startupPath -Force | Out-Null
                       }
 
                       Invoke-WebRequest -Uri $downloadUrl -OutFile $downloadPath -UseBasicParsing
-                      Write-Host "✅ Downloads.bat copied to $downloadPath"
+                      Write-Host "Downloads.bat copied to $downloadPath"
 
-                      # Run the batch file for the first time
                       cmd /c $downloadPath
-                      Write-Host "✅ Downloads.bat executed successfully"
+                      Write-Host "Downloads.bat executed successfully"
                       break
                   }
                   catch {
-                      Write-Host "❌ Error copying or executing Downloads.bat: $($_.Exception.Message)"
+                      Write-Host "Error copying or executing Downloads.bat: $($_.Exception.Message)"
                       break
                   }
               }
@@ -126,8 +283,26 @@ jobs:
               }
           }
 
-          # Keep runner alive
+          # Keep runner alive + Auto-backup C:\ThrowToSteal to Google Drive every 20 mins
+          $loopCount = 0
           while ($true) {
+              $loopCount++
               Write-Host "[$(Get-Date)] RDP Active - Use Ctrl+C in workflow to terminate"
+
+              if (($loopCount % 4 -eq 0) -and (Test-Path "C:\rclone\rclone.conf")) {
+                  try {
+                      $mcpSrc = "$rdpProfile\.gemini\config\mcp_config.json"
+                      if (Test-Path $mcpSrc) {
+                          New-Item -ItemType Directory -Path "C:\ThrowToSteal\config" -Force | Out-Null
+                          Copy-Item $mcpSrc "C:\ThrowToSteal\config\mcp_config.json" -Force
+                      }
+                      & "C:\rclone\rclone.exe" copy "C:\ThrowToSteal" "gdrive:ThrowToSteal" --config "C:\rclone\rclone.conf"
+                      Write-Host "[$(Get-Date)] Auto-backup to Google Drive completed."
+                  }
+                  catch {
+                      Write-Warning "Auto-backup warning: $($_.Exception.Message)"
+                  }
+              }
+
               Start-Sleep -Seconds 300
           }
